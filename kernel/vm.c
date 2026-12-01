@@ -301,30 +301,83 @@ uvmcopy(pagetable_t old, pagetable_t new, uint64 sz)
   pte_t *pte;
   uint64 pa, i;
   uint flags;
-  char *mem;
 
   for (i = 0; i < sz; i += PGSIZE) {
     if ((pte = walk(old, i, 0)) == 0)
-      continue; // page table entry hasn't been allocated
+      continue;
+
     if ((*pte & PTE_V) == 0)
-      continue; // physical page hasn't been allocated
+      continue;
+
     pa = PTE2PA(*pte);
     flags = PTE_FLAGS(*pte);
-    if ((mem = kalloc()) == 0)
-      goto err;
-    memmove(mem, (char *)pa, PGSIZE);
-    if (mappages(new, i, PGSIZE, (uint64)mem, flags) != 0) {
-      kfree(mem);
+
+    // Writable pages become read-only COW pages.
+    if (flags & PTE_W) {
+      flags = (flags & ~PTE_W) | PTE_COW;
+    }
+
+    // Share the physical page with the child.
+    krefinc(pa);
+
+    if (mappages(new, i, PGSIZE, pa, flags) != 0) {
+      kfree((void *)pa);
       goto err;
     }
+
+    // Update the parent's mapping only after child mapping succeeds.
+    if (*pte & PTE_W) {
+      *pte = PA2PTE(pa) | flags;
+    }
   }
+
   return 0;
 
 err:
+  // Remove child mappings and release their references.
   uvmunmap(new, 0, i / PGSIZE, 1);
   return -1;
 }
+// Resolve a copy-on-write page fault.
+// Returns 0 on success, -1 if the page is not COW or allocation fails.
+int
+cowfault(pagetable_t pagetable, uint64 va)
+{
+  pte_t *pte;
+  uint64 pa;
+  uint flags;
+  char *mem;
 
+  if (va >= MAXVA)
+    return -1;
+
+  va = PGROUNDDOWN(va);
+
+  pte = walk(pagetable, va, 0);
+
+  if (pte == 0 || (*pte & PTE_V) == 0 || (*pte & PTE_COW) == 0)
+    return -1;
+
+  pa = PTE2PA(*pte);
+  flags = PTE_FLAGS(*pte);
+
+  mem = kalloc();
+  if (mem == 0)
+    return -1;
+
+  // Copy the old shared page into the new private page.
+  memmove(mem, (char *)pa, PGSIZE);
+
+  // Make the new page writable and remove its COW marker.
+  *pte = PA2PTE((uint64)mem) | ((flags | PTE_W) & ~PTE_COW);
+
+  // Release this process's reference to the old physical page.
+  kfree((void *)pa);
+
+  sfence_vma();
+
+  return 0;
+}
 // mark a PTE invalid for user access.
 // used by exec for the user stack guard page.
 void
@@ -352,12 +405,19 @@ copyout(pagetable_t pagetable, uint64 psz, uint64 dstva, char *src, uint64 len)
     if (va0 >= MAXVA)
       return -1;
 
-    pa0 = walkaddr(pagetable, va0);
-    if (pa0 == 0) {
-      if ((pa0 = vmfault(pagetable, psz, va0, 0)) == 0) {
-        return -1;
-      }
-    }
+    pte = walk(pagetable, va0, 0);
+
+if (pte && (*pte & PTE_V) && (*pte & PTE_COW)) {
+  if (cowfault(pagetable, va0) < 0)
+    return -1;
+}
+
+pa0 = walkaddr(pagetable, va0);
+
+if (pa0 == 0) {
+  if ((pa0 = vmfault(pagetable, psz, va0, 0)) == 0)
+    return -1;
+}
 
     pte = walk(pagetable, va0, 0);
     // forbid copyout over read-only user text pages.

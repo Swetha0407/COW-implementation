@@ -1,6 +1,6 @@
-// Physical memory allocator, for user processes,
-// kernel stacks, page-table pages,
-// and pipe buffers. Allocates whole 4096-byte pages.
+
+// Physical memory allocator with reference counting for
+// Copy-on-Write (COW) page sharing.
 
 #include "types.h"
 #include "param.h"
@@ -11,17 +11,29 @@
 
 void freerange(void *pa_start, void *pa_end);
 
-extern char end[]; // first address after kernel.
-                   // defined by kernel.ld.
+extern char end[];
 
 struct run {
   struct run *next;
 };
 
+// Physical memory starts at KERNBASE.
+// One reference-count entry per physical page.
+#define NPAGES ((PHYSTOP - KERNBASE) / PGSIZE)
+
+static int page_ref[NPAGES];
+
 struct {
   struct spinlock lock;
   struct run *freelist;
 } kmem;
+
+// Convert a physical address into a reference-count array index.
+static int
+page_index(uint64 pa)
+{
+  return (pa - KERNBASE) / PGSIZE;
+}
 
 void
 kinit()
@@ -34,49 +46,94 @@ void
 freerange(void *pa_start, void *pa_end)
 {
   char *p;
+
   p = (char *)PGROUNDUP((uint64)pa_start);
-  for (; p + PGSIZE <= (char *)pa_end; p += PGSIZE)
+
+  for (; p + PGSIZE <= (char *)pa_end; p += PGSIZE) {
+    page_ref[page_index((uint64)p)] = 1;
     kfree(p);
+  }
 }
 
-// Free the page of physical memory pointed at by pa,
-// which normally should have been returned by a
-// call to kalloc().  (The exception is when
-// initializing the allocator; see kinit above.)
+// Decrease the reference count.
+// Return the page to the free list only when the count reaches zero.
 void
 kfree(void *pa)
 {
   struct run *r;
+  uint64 addr = (uint64)pa;
 
-  if (((uint64)pa % PGSIZE) != 0 || (char *)pa < end || (uint64)pa >= PHYSTOP)
+  if ((addr % PGSIZE) != 0 ||
+      (char *)pa < end ||
+      addr >= PHYSTOP)
     panic("kfree");
 
-  // Fill with junk to catch dangling refs.
+  acquire(&kmem.lock);
+
+  int index = page_index(addr);
+
+  if (page_ref[index] < 1)
+    panic("kfree ref");
+
+  page_ref[index]--;
+
+  // Another process still uses this physical page.
+  if (page_ref[index] > 0) {
+    release(&kmem.lock);
+    return;
+  }
+
+  // No references remain. The page can be reused.
   memset(pa, 1, PGSIZE);
 
   r = (struct run *)pa;
-
-  acquire(&kmem.lock);
   r->next = kmem.freelist;
   kmem.freelist = r;
+
   release(&kmem.lock);
 }
 
-// Allocate one 4096-byte page of physical memory.
-// Returns a pointer that the kernel can use.
-// Returns 0 if the memory cannot be allocated.
+// Allocate one physical page.
+// A newly allocated page starts with reference count 1.
 void *
 kalloc(void)
 {
   struct run *r;
 
   acquire(&kmem.lock);
+
   r = kmem.freelist;
-  if (r)
+
+  if (r) {
     kmem.freelist = r->next;
+    page_ref[page_index((uint64)r)] = 1;
+  }
+
   release(&kmem.lock);
 
   if (r)
-    memset((char *)r, 5, PGSIZE); // fill with junk
+    memset((char *)r, 5, PGSIZE);
+
   return (void *)r;
+}
+
+// Increase the reference count when a physical page is shared.
+void
+krefinc(uint64 pa)
+{
+  if ((pa % PGSIZE) != 0 ||
+      pa < (uint64)end ||
+      pa >= PHYSTOP)
+    panic("krefinc");
+
+  acquire(&kmem.lock);
+
+  int index = page_index(pa);
+
+  if (page_ref[index] < 1)
+    panic("krefinc ref");
+
+  page_ref[index]++;
+
+  release(&kmem.lock);
 }
